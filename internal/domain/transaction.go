@@ -42,3 +42,19 @@ type TransactionStats struct {
 	PeriodStart string `json:"period_start,omitempty"`
 	PeriodEnd   string `json:"period_end,omitempty"`
 }
+
+type CategoryStats struct {
+	Category          string `json:"category"`
+	TransactionsCount int64  `json:"transactions_count"`
+	TotalAmount       int64  `json:"total_amount"`
+	Currency          string `json:"currency"`
+}
+
+type MonthlyStats struct {
+	Month             string `json:"month"`
+	TransactionsCount int64  `json:"transactions_count"`
+	IncomeAmount      int64  `json:"income_amount"`
+	ExpenseAmount     int64  `json:"expense_amount"`
+	NetAmount         int64  `json:"net_amount"`
+	Currency          string `json:"currency"`
+}
