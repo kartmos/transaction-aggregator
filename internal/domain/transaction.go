@@ -51,7 +51,7 @@ type CategoryStats struct {
 }
 
 type MonthlyStats struct {
-	Month             string `json:"month"`
+	Month             int    `json:"month"`
 	TransactionsCount int64  `json:"transactions_count"`
 	IncomeAmount      int64  `json:"income_amount"`
 	ExpenseAmount     int64  `json:"expense_amount"`

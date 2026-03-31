@@ -63,21 +63,21 @@ func (r *TransactionRepository) CreateTransaction(ctx context.Context, tx domain
 func (r *TransactionRepository) GetTransactionsByUser(ctx context.Context, userID int64) ([]domain.Transaction, error) {
 	query := `
 		SELECT
-			t.id,
-			t.account_id,
-			t.amount,
-			t.category,
-			t.type,
-			t.transaction_date,
-			t.currency,
-			t.description,
-			t.external_ref,
-			t.created_at,
-			t.updated_at
-		FROM transactions t
-		INNER JOIN accounts a ON a.id = t.account_id
-		WHERE a.user_id = $1
-		ORDER BY t.transaction_date DESC, t.id DESC
+			transactions.id,
+			transactions.account_id,
+			transactions.amount,
+			transactions.category,
+			transactions.type,
+			transactions.transaction_date,
+			transactions.currency,
+			transactions.description,
+			transactions.external_ref,
+			transactions.created_at,
+			transactions.updated_at
+		FROM transactions
+		INNER JOIN accounts ON accounts.id = transactions.account_id
+		WHERE accounts.user_id = $1
+		ORDER BY transactions.transaction_date DESC, transactions.id DESC
 	`
 
 	rows, err := r.pool.Query(ctx, query, userID)
@@ -86,7 +86,33 @@ func (r *TransactionRepository) GetTransactionsByUser(ctx context.Context, userI
 	}
 	defer rows.Close()
 
-	return scanTransactions(rows)
+	var transactions []domain.Transaction
+	for rows.Next() {
+		var tx domain.Transaction
+		if err := rows.Scan(
+			&tx.ID,
+			&tx.AccountID,
+			&tx.Amount,
+			&tx.Category,
+			&tx.Type,
+			&tx.Date,
+			&tx.Currency,
+			&tx.Description,
+			&tx.ExternalRef,
+			&tx.CreatedAt,
+			&tx.UpdatedAt,
+		); err != nil {
+			return nil, err
+		}
+
+		transactions = append(transactions, tx)
+	}
+
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	return transactions, nil
 }
 
 func (r *TransactionRepository) GetStatsByCategory(
@@ -96,17 +122,17 @@ func (r *TransactionRepository) GetStatsByCategory(
 ) ([]domain.CategoryStats, error) {
 	query := `
 		SELECT
-			t.category,
+			transactions.category,
 			COUNT(*) AS transactions_count,
-			COALESCE(SUM(t.amount), 0) AS total_amount,
-			COALESCE(MAX(t.currency), '') AS currency
-		FROM transactions t
-		INNER JOIN accounts a ON a.id = t.account_id
-		WHERE a.user_id = $1
-		  AND ($2::timestamptz IS NULL OR t.transaction_date >= $2)
-		  AND ($3::timestamptz IS NULL OR t.transaction_date <= $3)
-		GROUP BY t.category
-		ORDER BY total_amount DESC, t.category ASC
+			COALESCE(SUM(transactions.amount), 0) AS total_amount,
+			COALESCE(MAX(transactions.currency), '') AS currency
+		FROM transactions
+		INNER JOIN accounts ON accounts.id = transactions.account_id
+		WHERE accounts.user_id = $1
+		  AND ($2::timestamptz IS NULL OR transactions.transaction_date >= $2)
+		  AND ($3::timestamptz IS NULL OR transactions.transaction_date <= $3)
+		GROUP BY transactions.category
+		ORDER BY total_amount DESC, transactions.category ASC
 	`
 
 	rows, err := r.pool.Query(ctx, query, userID, from, to)
@@ -138,22 +164,22 @@ func (r *TransactionRepository) GetMonthlyStats(
 ) ([]domain.MonthlyStats, error) {
 	query := `
 		SELECT
-			TO_CHAR(DATE_TRUNC('month', t.transaction_date), 'YYYY-MM') AS month,
+			EXTRACT(MONTH FROM transactions.transaction_date)::int AS month,
 			COUNT(*) AS transactions_count,
-			COALESCE(SUM(CASE WHEN t.type = 'income' THEN t.amount ELSE 0 END), 0) AS income_amount,
-			COALESCE(SUM(CASE WHEN t.type = 'expense' THEN t.amount ELSE 0 END), 0) AS expense_amount,
+			COALESCE(SUM(CASE WHEN transactions.type = 'income' THEN transactions.amount ELSE 0 END), 0) AS income_amount,
+			COALESCE(SUM(CASE WHEN transactions.type = 'expense' THEN transactions.amount ELSE 0 END), 0) AS expense_amount,
 			COALESCE(SUM(CASE
-				WHEN t.type = 'income' THEN t.amount
-				WHEN t.type = 'expense' THEN -t.amount
+				WHEN transactions.type = 'income' THEN transactions.amount
+				WHEN transactions.type = 'expense' THEN -transactions.amount
 				ELSE 0
 			END), 0) AS net_amount,
-			COALESCE(MAX(t.currency), '') AS currency
-		FROM transactions t
-		INNER JOIN accounts a ON a.id = t.account_id
-		WHERE a.user_id = $1
-		  AND EXTRACT(YEAR FROM t.transaction_date) = $2
-		GROUP BY DATE_TRUNC('month', t.transaction_date)
-		ORDER BY DATE_TRUNC('month', t.transaction_date) ASC
+			COALESCE(MAX(transactions.currency), '') AS currency
+		FROM transactions
+		INNER JOIN accounts ON accounts.id = transactions.account_id
+		WHERE accounts.user_id = $1
+		  AND EXTRACT(YEAR FROM transactions.transaction_date) = $2
+		GROUP BY EXTRACT(MONTH FROM transactions.transaction_date)
+		ORDER BY EXTRACT(MONTH FROM transactions.transaction_date)
 	`
 
 	rows, err := r.pool.Query(ctx, query, userID, year)
@@ -208,7 +234,33 @@ func (r *TransactionRepository) List(ctx context.Context, filter domain.Transact
 	}
 	defer rows.Close()
 
-	return scanTransactions(rows)
+	var transactions []domain.Transaction
+	for rows.Next() {
+		var tx domain.Transaction
+		if err := rows.Scan(
+			&tx.ID,
+			&tx.AccountID,
+			&tx.Amount,
+			&tx.Category,
+			&tx.Type,
+			&tx.Date,
+			&tx.Currency,
+			&tx.Description,
+			&tx.ExternalRef,
+			&tx.CreatedAt,
+			&tx.UpdatedAt,
+		); err != nil {
+			return nil, err
+		}
+
+		transactions = append(transactions, tx)
+	}
+
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	return transactions, nil
 }
 
 func (r *TransactionRepository) Aggregate(ctx context.Context, filter domain.TransactionFilter) (domain.TransactionStats, error) {
@@ -248,39 +300,3 @@ func (r *TransactionRepository) Aggregate(ctx context.Context, filter domain.Tra
 }
 
 const timeLayout = "2006-01-02T15:04:05Z07:00"
-
-type transactionRows interface {
-	Next() bool
-	Scan(dest ...any) error
-	Err() error
-}
-
-func scanTransactions(rows transactionRows) ([]domain.Transaction, error) {
-	var transactions []domain.Transaction
-	for rows.Next() {
-		var tx domain.Transaction
-		if err := rows.Scan(
-			&tx.ID,
-			&tx.AccountID,
-			&tx.Amount,
-			&tx.Category,
-			&tx.Type,
-			&tx.Date,
-			&tx.Currency,
-			&tx.Description,
-			&tx.ExternalRef,
-			&tx.CreatedAt,
-			&tx.UpdatedAt,
-		); err != nil {
-			return nil, err
-		}
-
-		transactions = append(transactions, tx)
-	}
-
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-
-	return transactions, nil
-}
