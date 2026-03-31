@@ -2,35 +2,64 @@ package main
 
 import (
 	"context"
-	"log"
+	"log/slog"
 	"net/http"
 	"os"
 	"os/signal"
 	"syscall"
 	"time"
 
-	"transaction-aggregator/internal/app"
+	"transaction-aggregator/internal/auth"
 	"transaction-aggregator/internal/config"
+	handlerhttp "transaction-aggregator/internal/handler/http"
+	"transaction-aggregator/internal/repository/postgres"
+	"transaction-aggregator/internal/service"
+	pgclient "transaction-aggregator/pkg/postgres"
 )
 
 func main() {
 	cfg := config.MustLoad()
+	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{
+		Level: slog.LevelInfo,
+	}))
+	slog.SetDefault(logger)
 
-	application, err := app.New(cfg)
+	jwtTTL, err := time.ParseDuration(cfg.JWT.TTL)
 	if err != nil {
-		log.Fatalf("app init failed: %v", err)
+		logger.Error("invalid jwt ttl", "value", cfg.JWT.TTL, "error", err)
+		os.Exit(1)
 	}
+
+	pg, err := pgclient.New(cfg.PG.DSN)
+	if err != nil {
+		logger.Error("postgres init failed", "error", err)
+		os.Exit(1)
+	}
+	defer pg.Close()
+	logger.Info("postgres connected")
+
+	transactionRepo := postgres.NewTransactionRepository(pg.Pool())
+	transactionService := service.NewTransactionService(transactionRepo)
+	authManager := auth.NewManager(cfg.JWT.Secret, jwtTTL)
+	transactionHandler := handlerhttp.NewTransactionHandler(transactionService, authManager)
+
+	router := http.NewServeMux()
+	transactionHandler.Register(router)
+	handler := handlerhttp.LoggingMiddleware(logger.With("layer", "http_middleware"))(router)
 
 	server := &http.Server{
 		Addr:              cfg.HTTP.Addr,
-		Handler:           application.Router(),
+		Handler:           handler,
 		ReadHeaderTimeout: 5 * time.Second,
+		IdleTimeout:       30 * time.Second,
+		WriteTimeout:      10 * time.Second,
 	}
 
 	go func() {
-		log.Printf("http server started on %s", cfg.HTTP.Addr)
+		logger.Info("http server started", "addr", cfg.HTTP.Addr)
 		if err := server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-			log.Fatalf("http server failed: %v", err)
+			logger.Error("http server failed", "error", err)
+			os.Exit(1)
 		}
 	}()
 
@@ -40,12 +69,12 @@ func main() {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
+	logger.Info("shutdown signal received")
 
 	if err := server.Shutdown(ctx); err != nil {
-		log.Printf("server shutdown failed: %v", err)
+		logger.Error("server shutdown failed", "error", err)
+		return
 	}
 
-	if err := application.Close(); err != nil {
-		log.Printf("app close failed: %v", err)
-	}
+	logger.Info("http server stopped")
 }
