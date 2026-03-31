@@ -5,6 +5,7 @@ import (
 	"errors"
 	nethttp "net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"transaction-aggregator/internal/domain"
@@ -15,106 +16,200 @@ type Handler struct {
 	service *service.TransactionService
 }
 
+type createTransactionRequest struct {
+	AccountID   int64  `json:"account_id"`
+	Amount      int64  `json:"amount"`
+	Category    string `json:"category"`
+	Type        string `json:"type"`
+	Date        string `json:"date"`
+	Currency    string `json:"currency"`
+	Description string `json:"description"`
+	ExternalRef string `json:"external_ref"`
+}
+
+type errorResponse struct {
+	Error string `json:"error"`
+}
+
+type transactionsResponse struct {
+	Transactions []domain.Transaction `json:"transactions"`
+}
+
+type categoryStatsResponse struct {
+	Items []domain.CategoryStats `json:"items"`
+}
+
+type monthlyStatsResponse struct {
+	Items []domain.MonthlyStats `json:"items"`
+}
+
 func NewTransactionHandler(service *service.TransactionService) *Handler {
 	return &Handler{service: service}
 }
 
 func (h *Handler) Register(mux *nethttp.ServeMux) {
 	mux.HandleFunc("POST /transactions", h.createTransaction)
-	mux.HandleFunc("GET /transactions", h.listTransactions)
-	mux.HandleFunc("GET /transactions/aggregate", h.aggregateTransactions)
+	mux.HandleFunc("GET /transactions", h.getTransactions)
+	mux.HandleFunc("GET /stats/categories", h.getCategoryStats)
+	mux.HandleFunc("GET /stats/monthly", h.getMonthlyStats)
 	mux.HandleFunc("GET /health", h.health)
 }
 
 func (h *Handler) createTransaction(w nethttp.ResponseWriter, r *nethttp.Request) {
-	var payload domain.Transaction
-	if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
-		writeJSON(w, nethttp.StatusBadRequest, map[string]string{"error": "invalid request body"})
+	var req createTransactionRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, nethttp.StatusBadRequest, "invalid request body")
 		return
 	}
 
-	tx, err := h.service.Create(r.Context(), payload)
+	tx, err := buildTransactionFromRequest(req)
 	if err != nil {
-		status := nethttp.StatusInternalServerError
-		if errors.Is(err, service.ErrInvalidTransaction) {
-			status = nethttp.StatusBadRequest
-		}
-
-		writeJSON(w, status, map[string]string{"error": err.Error()})
+		writeError(w, nethttp.StatusBadRequest, err.Error())
 		return
 	}
 
-	writeJSON(w, nethttp.StatusCreated, tx)
+	created, err := h.service.AddTransaction(r.Context(), tx)
+	if err != nil {
+		handleServiceError(w, err)
+		return
+	}
+
+	writeJSON(w, nethttp.StatusCreated, created)
 }
 
-func (h *Handler) listTransactions(w nethttp.ResponseWriter, r *nethttp.Request) {
-	filter, err := parseFilter(r)
+func (h *Handler) getTransactions(w nethttp.ResponseWriter, r *nethttp.Request) {
+	userID, err := parseRequiredInt64(r, "user_id")
 	if err != nil {
-		writeJSON(w, nethttp.StatusBadRequest, map[string]string{"error": err.Error()})
+		writeError(w, nethttp.StatusBadRequest, err.Error())
 		return
 	}
 
-	result, err := h.service.List(r.Context(), filter)
+	transactions, err := h.service.GetTransactionsByUser(r.Context(), userID)
 	if err != nil {
-		writeJSON(w, nethttp.StatusInternalServerError, map[string]string{"error": err.Error()})
+		handleServiceError(w, err)
 		return
 	}
 
-	writeJSON(w, nethttp.StatusOK, result)
+	writeJSON(w, nethttp.StatusOK, transactionsResponse{Transactions: transactions})
 }
 
-func (h *Handler) aggregateTransactions(w nethttp.ResponseWriter, r *nethttp.Request) {
-	filter, err := parseFilter(r)
+func (h *Handler) getCategoryStats(w nethttp.ResponseWriter, r *nethttp.Request) {
+	userID, err := parseRequiredInt64(r, "user_id")
 	if err != nil {
-		writeJSON(w, nethttp.StatusBadRequest, map[string]string{"error": err.Error()})
+		writeError(w, nethttp.StatusBadRequest, err.Error())
 		return
 	}
 
-	result, err := h.service.Aggregate(r.Context(), filter)
+	from, err := parseOptionalTime(r.URL.Query().Get("from"))
 	if err != nil {
-		writeJSON(w, nethttp.StatusInternalServerError, map[string]string{"error": err.Error()})
+		writeError(w, nethttp.StatusBadRequest, "invalid from parameter")
 		return
 	}
 
-	writeJSON(w, nethttp.StatusOK, result)
+	to, err := parseOptionalTime(r.URL.Query().Get("to"))
+	if err != nil {
+		writeError(w, nethttp.StatusBadRequest, "invalid to parameter")
+		return
+	}
+
+	items, err := h.service.AggregateByCategory(r.Context(), userID, from, to)
+	if err != nil {
+		handleServiceError(w, err)
+		return
+	}
+
+	writeJSON(w, nethttp.StatusOK, categoryStatsResponse{Items: items})
+}
+
+func (h *Handler) getMonthlyStats(w nethttp.ResponseWriter, r *nethttp.Request) {
+	userID, err := parseRequiredInt64(r, "user_id")
+	if err != nil {
+		writeError(w, nethttp.StatusBadRequest, err.Error())
+		return
+	}
+
+	year, err := parseRequiredInt(r, "year")
+	if err != nil {
+		writeError(w, nethttp.StatusBadRequest, err.Error())
+		return
+	}
+
+	items, err := h.service.CalculateStats(r.Context(), userID, year)
+	if err != nil {
+		handleServiceError(w, err)
+		return
+	}
+
+	writeJSON(w, nethttp.StatusOK, monthlyStatsResponse{Items: items})
 }
 
 func (h *Handler) health(w nethttp.ResponseWriter, _ *nethttp.Request) {
 	writeJSON(w, nethttp.StatusOK, map[string]string{"status": "ok"})
 }
 
-func parseFilter(r *nethttp.Request) (domain.TransactionFilter, error) {
-	query := r.URL.Query()
-	filter := domain.TransactionFilter{
-		Category: query.Get("category"),
-		Type:     domain.TransactionType(query.Get("type")),
+func buildTransactionFromRequest(req createTransactionRequest) (domain.Transaction, error) {
+	if req.AccountID <= 0 {
+		return domain.Transaction{}, errors.New("account_id is required")
+	}
+	if req.Amount == 0 {
+		return domain.Transaction{}, errors.New("amount must not be zero")
+	}
+	if strings.TrimSpace(req.Category) == "" {
+		return domain.Transaction{}, errors.New("category is required")
+	}
+	if strings.TrimSpace(req.Type) == "" {
+		return domain.Transaction{}, errors.New("type is required")
+	}
+	if strings.TrimSpace(req.Currency) == "" {
+		return domain.Transaction{}, errors.New("currency is required")
 	}
 
-	accountID := query.Get("account_id")
-	if accountID != "" {
-		parsed, err := strconv.ParseInt(accountID, 10, 64)
-		if err != nil {
-			return domain.TransactionFilter{}, errors.New("invalid account_id parameter")
-		}
-		filter.AccountID = parsed
-	}
-
-	from, err := parseTime(query.Get("from"))
+	transactionDate, err := time.Parse(time.RFC3339, req.Date)
 	if err != nil {
-		return domain.TransactionFilter{}, errors.New("invalid from parameter")
-	}
-	to, err := parseTime(query.Get("to"))
-	if err != nil {
-		return domain.TransactionFilter{}, errors.New("invalid to parameter")
+		return domain.Transaction{}, errors.New("date must be in RFC3339 format")
 	}
 
-	filter.From = from
-	filter.To = to
-
-	return filter, nil
+	return domain.Transaction{
+		AccountID:   req.AccountID,
+		Amount:      req.Amount,
+		Category:    req.Category,
+		Type:        domain.TransactionType(req.Type),
+		Date:        transactionDate,
+		Currency:    strings.ToUpper(req.Currency),
+		Description: req.Description,
+		ExternalRef: req.ExternalRef,
+	}, nil
 }
 
-func parseTime(value string) (*time.Time, error) {
+func parseRequiredInt64(r *nethttp.Request, key string) (int64, error) {
+	value := r.URL.Query().Get(key)
+	if value == "" {
+		return 0, errors.New(key + " is required")
+	}
+
+	parsed, err := strconv.ParseInt(value, 10, 64)
+	if err != nil {
+		return 0, errors.New("invalid " + key)
+	}
+
+	return parsed, nil
+}
+
+func parseRequiredInt(r *nethttp.Request, key string) (int, error) {
+	value := r.URL.Query().Get(key)
+	if value == "" {
+		return 0, errors.New(key + " is required")
+	}
+
+	parsed, err := strconv.Atoi(value)
+	if err != nil {
+		return 0, errors.New("invalid " + key)
+	}
+
+	return parsed, nil
+}
+
+func parseOptionalTime(value string) (*time.Time, error) {
 	if value == "" {
 		return nil, nil
 	}
@@ -125,6 +220,19 @@ func parseTime(value string) (*time.Time, error) {
 	}
 
 	return &parsed, nil
+}
+
+func handleServiceError(w nethttp.ResponseWriter, err error) {
+	if errors.Is(err, service.ErrInvalidTransaction) {
+		writeError(w, nethttp.StatusBadRequest, err.Error())
+		return
+	}
+
+	writeError(w, nethttp.StatusInternalServerError, "internal server error")
+}
+
+func writeError(w nethttp.ResponseWriter, status int, message string) {
+	writeJSON(w, status, errorResponse{Error: message})
 }
 
 func writeJSON(w nethttp.ResponseWriter, status int, payload any) {
