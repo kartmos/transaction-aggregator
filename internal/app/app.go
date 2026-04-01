@@ -2,7 +2,9 @@ package app
 
 import (
 	"net/http"
+	"time"
 
+	"transaction-aggregator/internal/auth"
 	"transaction-aggregator/internal/config"
 	handlerhttp "transaction-aggregator/internal/handler/http"
 	"transaction-aggregator/internal/repository/postgres"
@@ -21,9 +23,16 @@ func New(cfg config.Config) (*App, error) {
 		return nil, err
 	}
 
+	jwtTTL, err := time.ParseDuration(cfg.JWT.TTL)
+	if err != nil {
+		pg.Close()
+		return nil, err
+	}
+
 	transactionRepo := postgres.NewTransactionRepository(pg.Pool())
 	transactionService := service.NewTransactionService(transactionRepo)
-	transactionHandler := handlerhttp.NewTransactionHandler(transactionService)
+	authManager := auth.NewManager(cfg.JWT.Secret, jwtTTL)
+	transactionHandler := handlerhttp.NewTransactionHandler(transactionService, authManager)
 
 	router := http.NewServeMux()
 	transactionHandler.Register(router)
